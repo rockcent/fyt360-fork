@@ -576,7 +576,7 @@ const PROVIDERS: string[] = [
  * DATABASE_22001（实测 2705 行全批失败）。故 rowKey 一律压成**12 位短哈希**。
  * 长度预算：provider(≤8) + ':' + orderid(≤26) + ':' + 12 = 47 < 64✅
  */
-function shortHash(s: string): string {
+export function shortHash(s: string): string {
   // FNV-1a 32bit ×2 拼 16 hex，取前 12 位；够短且冲突概率对本场景可忽略
   const h1 = fnv1a(s, 0x811c9dc5);
   const h2 = fnv1a(s, 0x01000193 ^ 0x9e3779b9);
@@ -1066,6 +1066,22 @@ export async function runOrdersync(
 ): Promise<SyncStats> {
   const cfg = await resolveHjkConfig(siteCode);
   const { rows: siteRows } = await pool.query(`SELECT site_id, created_at FROM site WHERE code = $1 LIMIT 1`, [siteCode]);
+  // ⚠️ 互斥开关：站点启用京东官方直连（jd_union 凭据测试通过）后，
+  //    聚合 pforder 的 pf_type=1（京东）必须跳过——两者是同一笔钱的两个视角，
+  //    双开会重复结算元宝 + 三跳佣金。只过滤 jd 桶，其他平台不受影响。
+  const siteIdForSwitch = siteRows[0] ? String(siteRows[0].site_id) : '';
+  const { rows: jdDirectRows } = siteIdForSwitch
+    ? await pool.query(
+        `SELECT 1 FROM provider_config
+          WHERE site_id = $1::uuid AND provider = 'jd_union'
+            AND status = 'active' AND test_status = 'passed' LIMIT 1`,
+        [siteIdForSwitch],
+      )
+    : { rows: [] as unknown[] };
+  const jdOfficialEnabled = jdDirectRows.length > 0;
+  /** 官方直连启用时剔除聚合京东单（仅作用于 pforder 的 pf_type=1 落桶） */
+  const guardJd = (list: NormOrder[]): NormOrder[] =>
+    jdOfficialEnabled ? list.filter((o) => o.provider !== 'jd') : list;
   if (!siteRows[0]) throw new Error(`站点不存在：${siteCode}`);
   const siteId = String(siteRows[0].site_id);
   // ⛔ 同步起点下限 = 建站时间（D先生 2026-10-10 归口：建站前的订单必非本系统产生）
@@ -1134,6 +1150,8 @@ export async function runOrdersync(
           const batch = segs.slice(i, i + SEGMENT_CONCURRENCY);
           const results = await Promise.all(batch.map((s) => fetcher(cfg.apikey, s.from, s.to, cfg.apiSecret)));
           for (const orders of results) {
+            // backfill 只跑历史回填：官方 API 不覆盖这么早的窗口，此处不过滤 jd，
+            // 否则历史未结算单会永久丢失（复审 P1）。历史单按聚合口径落库即可。
             if (orders.length) {
               stat.fetched += orders.length;
               stat.upserted += await upsertOrders(siteId, orders);
@@ -1163,9 +1181,10 @@ export async function runOrdersync(
             const batch = segs.slice(i, i + SEGMENT_CONCURRENCY);
             const results = await Promise.all(batch.map((s) => fetcher(cfg.apikey, s.from, s.to, cfg.apiSecret)));
             for (const orders of results) {
-              if (orders.length) {
+              const guarded = guardJd(orders);
+              if (guarded.length) {
                 stat.fetched += orders.length;
-                stat.upserted += await upsertOrders(siteId, orders);
+                stat.upserted += await upsertOrders(siteId, guarded);
               }
             }
             done += batch.length;
@@ -1173,8 +1192,9 @@ export async function runOrdersync(
           stat.segments = done;
         } else {
           const orders = await fetcher(cfg.apikey, start, fetchEnd, cfg.apiSecret);
+          const guarded = guardJd(orders);
           stat.fetched = orders.length;
-          stat.upserted = await upsertOrders(siteId, orders);
+          stat.upserted = await upsertOrders(siteId, guarded);
         }
       }
     } catch (e) {

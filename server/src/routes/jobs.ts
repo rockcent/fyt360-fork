@@ -6,6 +6,7 @@ import { Router, type Request, type Response, type NextFunction } from 'express'
 import crypto from 'node:crypto';
 import { pool } from '../db/client.js';
 import { runOrdersync } from '../jobs/ordersync.js';
+import { runJdUnionSync } from '../jobs/jd-order-sync.js';
 import { runCheckinRemind } from '../jobs/checkin-remind.js';
 import { runOrdersweep, PAY_WINDOW_MIN } from '../jobs/ordersweep.js';
 import { runBrandSync } from '../jobs/brand-sync.js';
@@ -34,6 +35,24 @@ jobsRouter.post('/ordersync/cron', async (req: Request, res: Response, next: Nex
     }
     const site = await resolveSite(req);
     const stats = await runOrdersync(site);
+    res.json({ ok: true, data: stats });
+  } catch (e) {
+    next(e);
+  }
+});
+
+/**
+ * 京东联盟官方直连定时同步：token = HMAC(JWT_SECRET,'jd-union') 前 32 hex。
+ * ⚠️ 未配置 jd_union 凭据的站点会抛错；定时器按站点逐个触发即可（无凭据站点报错属正常跳过）。
+ */
+jobsRouter.post('/jd-union/cron', async (req: Request, res: Response, next: NextFunction) => {
+  try {
+    const token = String(req.query.token ?? req.headers['x-cron-token'] ?? '');
+    if (!process.env.JWT_SECRET || token !== cronToken('jd-union')) {
+      throw new HttpError(401, 'BAD_CRON_TOKEN', '定时触发 token 无效');
+    }
+    const site = await resolveSite(req);
+    const stats = await runJdUnionSync(site);
     res.json({ ok: true, data: stats });
   } catch (e) {
     next(e);

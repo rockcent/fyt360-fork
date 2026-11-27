@@ -67,6 +67,19 @@ const JOBS = {
     desc: 'fyt360 ordersweep timer (5min -> cloudrun ordersweep endpoint)',
     envExtra: {},
   },
+  // 京东联盟官方直连订单同步（2026-11-27）：每 30 分钟按站点水位续拉。
+  // ⚠️ 与聚合 pforder 的 jd 桶互斥：ordersync.ts 检测到本站 jd_union 测试通过会跳过聚合京东单。
+  'jd-union': {
+    funcName: 'jd-union-timer',
+    funcDir: 'jd-union-timer',
+    triggerName: 'jd-union-30min',
+    cron: process.env.JDUNION_TRIGGER ?? '0 */30 * * * * *',
+    url: jobUrl('JDUNION_URL', 'jd-union'),
+    hmac: 'jd-union',
+    envPrefix: 'JDUNION',
+    desc: 'fyt360 jd union direct timer (30min -> cloudrun jd-union cron endpoint)',
+    envExtra: { JDUNION_SITES: process.env.JDUNION_SITES ?? 'site-a' },
+  },
   // 品牌三轨对账（2026-10-10）：actlist 失效 actid 自动禁用 + 楼层 cid 引用报告，每日 07:30。
   'brand-sync': {
     funcName: 'brand-sync-timer',

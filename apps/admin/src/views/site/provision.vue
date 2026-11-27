@@ -253,6 +253,9 @@
             <span class="btn-note">企业 ID 还须人工在微信公众平台后台绑定，平台侧无法代劳。</span>
           </div>
         </section>
+
+        <!-- ⑥ 京东联盟官方直连：独立组件，不参与屏52「站点是否开通」判定 -->
+        <JdUnionCard v-if="siteId" :site-id="siteId" />
       </div>
 
       <!-- 开通检查清单（admin-52 设计稿 1:1 2026-10-09 重导版：标题+右侧注+chips 状态副文案+下载成功条）。
@@ -289,6 +292,7 @@
 import { computed, onMounted, reactive, ref, watch } from 'vue';
 import { ElMessage } from 'element-plus';
 import { adminApi } from '../../lib/api.js';
+import JdUnionCard from './JdUnionCard.vue';
 
 const props = defineProps({ site: { type: Object, default: null } });
 const emit = defineEmits(['done']);

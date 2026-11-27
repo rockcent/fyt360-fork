@@ -32,6 +32,7 @@ import { chatRouter } from './routes/chat.js';
 import { checkinRouter } from './routes/checkin.js';
 import { favoriteRouter } from './routes/favorite.js'; // 决策#41 我的收藏 / 浏览足迹
 import { provisionRouter } from './routes/site-provision.js'; // 决策#43 屏52 凭据开通向导（4 组凭据，唯一做连通测试的是蚂蚁星球）
+import { jdUnionRouter } from './routes/jd-union.js'; // 京东联盟官方直连凭据（provider_config jd_union）
 import { provisionGate } from './middleware/provision-gate.js'; // 决策#43 未开通站点白名单拦截（server 端强制，绕前端也拿不到数据）
 import { checkinAdminRouter } from './routes/admin-checkin.js';
 import { hotwordAdminRouter } from './routes/admin-hotword.js';
@@ -86,6 +87,7 @@ app.use('/api/admin/members', membersRouter);
 //   谁先注册谁先吃。provision 的路径多一层、更具体，先挂它最安全，
 //   且下面还有 UUID 守卫兜底（双重保险）。
 app.use('/api/admin/sites/provision', provisionRouter); // 屏 52 凭据开通向导
+app.use('/api/admin/jd-union', jdUnionRouter); // 京东联盟官方直连凭据 + 手动同步（独立端点，不动开通语义）
 app.use('/api/admin/sites', sitesRouter);
 app.use('/api/admin', adminGoodsRouter);
 app.use('/api/admin/distribution', distributionRouter);
