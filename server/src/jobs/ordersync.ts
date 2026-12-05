@@ -18,6 +18,7 @@ import { hjkCall, md5Sign, md5SignWithApikey } from '../lib/haojingke.js';
 import { resolveHjkConfig } from '../lib/provider.js';
 import { GATEWAY_HTTPS } from '../lib/haojingke.js';
 import { INGOT_PER_YUAN, PROVIDER_CPS } from '../lib/constants.js';
+import { hjkDate as toDate } from '../lib/hjk-time.js';
 
 /**
  * 翻页上限（防死循环）。40 页 × limit 100 = 4000 行/次。
@@ -43,22 +44,6 @@ export interface SyncStats {
   chargedBack: number;
 }
 
-const toDate = (v: unknown): Date | undefined => {
-  if (v == null || v === '' || v === 0) return undefined;
-  const n = Number(v);
-  // ⛔ 时区铁律（2026-10-10 D先生 实锤「订单时间跑到未来 18:42」）：好京客字符串时间
-  //   （createdtime/updatedtime "YYYY-MM-DD HH:mm:ss"）是**北京时间**；容器 UTC 时区下
-  //   new Date(串) 会按 UTC 解析 → 入库快 +8h（10:42 存成 18:42 显示）。秒级时间戳无此问题。
-  //   无时区标记的日期串必须显式按 +08:00 解析。
-  const s = String(v);
-  const d =
-    Number.isFinite(n) && n > 1e9
-      ? new Date(n * (n < 1e12 ? 1000 : 1))
-      : /^\d{4}-\d{2}-\d{2}[ T]\d{2}:\d{2}(:\d{2})?$/.test(s)
-        ? new Date(s.replace(' ', 'T') + '+08:00')
-        : new Date(s);
-  return Number.isNaN(d.getTime()) ? undefined : d;
-};
 const num = (v: unknown): number => {
   const n = Number(v);
   return Number.isFinite(n) ? n : 0;

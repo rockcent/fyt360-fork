@@ -33,6 +33,7 @@ import { checkinRouter } from './routes/checkin.js';
 import { favoriteRouter } from './routes/favorite.js'; // 决策#41 我的收藏 / 浏览足迹
 import { provisionRouter } from './routes/site-provision.js'; // 决策#43 屏52 凭据开通向导（4 组凭据，唯一做连通测试的是蚂蚁星球）
 import { jdUnionRouter } from './routes/jd-union.js'; // 京东联盟官方直连凭据（provider_config jd_union）
+import { allianceRouter } from './routes/alliance.js'; // 络享 alliance 只读 CPS 事件端点（契约 v4）
 import { provisionGate } from './middleware/provision-gate.js'; // 决策#43 未开通站点白名单拦截（server 端强制，绕前端也拿不到数据）
 import { checkinAdminRouter } from './routes/admin-checkin.js';
 import { hotwordAdminRouter } from './routes/admin-hotword.js';
@@ -76,6 +77,7 @@ app.use('/api/site', siteRouter);
 //   C 端（/api/site）与登录（/api/auth）不受影响——运营进得去才能把站开通。
 app.use('/api/admin', provisionGate);
 app.use('/api/link', linkRouter);
+app.use('/api/integration/alliance', allianceRouter); // 络享 S2S 只读端点（HMAC，不触发资金副作用）
 app.use('/api/jobs', jobsRouter);
 app.use('/api/admin/ingot', ingotRouter);
 app.use('/api/admin/dashboard', dashboardRouter);
