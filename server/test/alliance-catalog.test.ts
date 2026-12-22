@@ -70,3 +70,25 @@ test('catalog checks signed site and dedicated permission before loading any pro
     server.close();
   }
 });
+
+test('goods projection retains one observation per site and never treats a VIP discount rate as coupon value', async () => {
+  const { createCatalogReader } = await import('../src/lib/alliance-catalog.js');
+  const vip = { goodsId: 'vip-1', goodsName: '测试商品', marketPrice: '89.90', vipPrice: '32.90',
+    discount: '3.6', couponInfo: { useEndTime: '2026-12-25', link: 'provider-only' }, link: 'provider-only' };
+  const reader = createCatalogReader({
+    readGoodsList: async () => ({ items: [vip, vip], cursor: null, hasMore: false, size: 20 }),
+    readGoodsDetail: async () => ({ ...vip, goodsId: 'different-product' }),
+    fetchActivityPage: async () => null,
+    fetchFasttype: async () => ({ ok: true, data: [] }),
+  });
+  const query = { kind: 'vip', keyword: '', page: 1 } as const;
+  const a = await reader('a', 'internal-key', query);
+  const b = await reader('b', 'internal-key', query);
+  assert.equal(a.items.length, 1);
+  assert.notEqual(a.items[0].ref, b.items[0].ref);
+  assert.equal(a.items[0].coupon, null);
+  assert.equal(a.items[0].endsAt, '2026-12-25T15:59:59.000Z');
+  assert.equal(JSON.stringify(a).includes('provider-only'), false);
+  await assert.rejects(reader('b', 'internal-key', { ...query, candidate: a.items[0].ref }));
+  await assert.rejects(reader('a', 'internal-key', { ...query, candidate: a.items[0].ref }));
+});

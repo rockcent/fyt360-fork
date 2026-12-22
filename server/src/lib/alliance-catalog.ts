@@ -79,11 +79,13 @@ function standalone(site: string, kind: 'activity' | 'points', row: Record<strin
 
 function goods(site: string, kind: CatalogKind, row: Record<string, unknown>) {
   const item = normalizeGoods(kind, row);
+  const vipCoupon = kind === 'vip' && row.couponInfo && typeof row.couponInfo === 'object' && !Array.isArray(row.couponInfo)
+    ? row.couponInfo as Record<string, unknown> : undefined;
   if (!item.id || !text(item.title)) return null;
   return {
     ref: ref(site, kind, item.id), kind, title: text(item.title), terms: null, category: null,
-    startsAt: catalogDate(row.coupon_start_time ?? row.couponStartTime),
-    endsAt: catalogDate(row.coupon_end_time ?? row.couponEndTime, true),
+    startsAt: catalogDate(row.coupon_start_time ?? row.couponStartTime ?? vipCoupon?.useStartTime),
+    endsAt: catalogDate(row.coupon_end_time ?? row.couponEndTime ?? vipCoupon?.useEndTime, true),
     minPoints: null, maxPoints: null,
     price: amount(kind === 'vip' ? row.marketPrice : row.price),
     offerPrice: amount(kind === 'vip' ? row.vipPrice : row.price_after),
