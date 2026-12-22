@@ -69,7 +69,10 @@ export async function readGoodsList(platform: string, query: Record<string, unkn
   const size = Number(params.pagesize ?? params.page_size ?? 10);
   const { items, hasMore, cursor } = extractList(platform, payload, size);
 
-  return { items, hasMore, cursor, size };
+  const body = payload.data as Record<string, unknown> | undefined;
+  const cursorParam = platform === 'tb' && ![body?.min_id].some((v) => v !== undefined && v !== null && v !== '') &&
+    body?.tb_p !== undefined && body.tb_p !== null && body.tb_p !== '' ? 'tb_p' : 'min_id';
+  return { items, hasMore, cursor, size, cursorParam };
 }
 
 export async function readGoodsDetail(platform: string, params: Record<string, string | number | undefined>, apikey: string, boundedRead = false) {
@@ -86,6 +89,10 @@ export async function readGoodsDetail(platform: string, params: Record<string, s
       ((data.goods as Record<string, unknown>) ?? null) ??
       ((data.goodsInfo as Record<string, unknown>) ?? null) ??
       data;
+  }
+  if (boundedRead && (!item || typeof item !== 'object' || Array.isArray(item) ||
+    !String((platform === 'vip' ? item.goodsId : item.goods_id) ?? '').trim())) {
+    throw new HttpError(502, '商品详情响应缺少有效标识', 'CATALOG_INVALID_DETAIL');
   }
   return item;
 }

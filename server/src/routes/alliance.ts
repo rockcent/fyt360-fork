@@ -32,6 +32,7 @@ export interface AllianceUnionResult {
 export interface AllianceDeps {
   resolveSiteId: (siteCode: string) => Promise<string>;
   resolveApikey: (siteId: string) => Promise<string>;
+  resolveCatalogSite: (siteCode: string) => Promise<string>;
   callPforder: (
     params: Record<string, string | number | undefined>,
     apikey: string,
@@ -202,6 +203,10 @@ const defaultDeps: AllianceDeps = {
     const cfg = await resolveHjkConfigBySiteId(siteId);
     return cfg.apikey;
   },
+  async resolveCatalogSite(code) {
+    const { resolveCatalogSite } = await import('../lib/provider.js');
+    return resolveCatalogSite(code);
+  },
   async callPforder(params, apikey): Promise<Record<string, unknown>> {
     const { hjkCall } = await import('../lib/haojingke.js');
     const { payload } = await hjkCall('index/pforder', params, apikey, 'v2');
@@ -227,7 +232,7 @@ export function createAllianceRouter(overrides?: Partial<AllianceDeps>): Router 
     const key = headerString(req, 'x-alliance-key');
     const ts = headerString(req, 'x-alliance-timestamp');
     const sig = headerString(req, 'x-alliance-signature');
-    const entry = keys[key];
+    const entry = Object.prototype.hasOwnProperty.call(keys, key) ? keys[key] : undefined;
     if (!key || !entry?.secret) {
       throw new HttpError(401, 'S2S key 无效', 'ALLIANCE_BAD_KEY');
     }
@@ -265,28 +270,50 @@ export function createAllianceRouter(overrides?: Partial<AllianceDeps>): Router 
     return { key, site, entry };
   }
 
-  function authenticateCatalog(req: Request) {
-    const { site, entry } = authenticate(req);
-    if (!Array.isArray(entry.catalogSites) || !entry.catalogSites.includes(site)) {
+  const catalogInflight = new Map<string, Promise<unknown>>();
+  const catalogAccessBudget = new Map<string, { started: number; count: number }>();
+
+  function requireCatalogScope(req: Request) {
+    const signed = authenticate(req);
+    if (!Array.isArray(signed.entry.catalogSites) || !signed.entry.catalogSites.includes(signed.site)) {
       throw new HttpError(403, '目录选品未授权', 'CATALOG_SCOPE_REQUIRED');
     }
+    return signed;
+  }
+
+  function authenticateCatalog(req: Request, res: Response) {
+    const { site, key } = requireCatalogScope(req);
+    const at = deps.nowMs();
+    for (const [id, bucket] of catalogAccessBudget) if (at - bucket.started >= 1000) catalogAccessBudget.delete(id);
+    const budget = catalogAccessBudget.get(key);
+    if ((budget?.count ?? 0) >= 30 || (!budget && catalogAccessBudget.size >= 256)) {
+      res.set('Retry-After', '1');
+      throw new HttpError(429, '请稍后刷新目录', 'CATALOG_THROTTLED');
+    }
+    if (budget) budget.count += 1;
+    else catalogAccessBudget.set(key, { started: at, count: 1 });
     return site;
   }
-  router.get('/catalog/access', (req, res, next) => {
+  function rejectCatalog(res: Response, error: unknown) {
+    const status = error instanceof HttpError ? error.status : 502;
+    const code = status === 504 ? 'CATALOG_UPSTREAM_TIMEOUT' : status === 502 ? 'CATALOG_UPSTREAM_UNAVAILABLE'
+      : error instanceof HttpError ? error.code : 'CATALOG_FAILED';
+    res.status(status).json({ ok: false, code });
+  }
+  router.get('/catalog/access', async (req, res) => {
     res.set('Cache-Control', 'no-store');
     try {
-      const site = authenticateCatalog(req);
       if (Object.keys(req.query).length !== 1) throw new HttpError(400, '目录查询参数无效', 'CATALOG_BAD_QUERY');
+      const site = authenticateCatalog(req, res);
+      await deps.resolveCatalogSite(site);
       res.json({ ok: true, data: { site, allowed: true } });
-    } catch (error) { next(error); }
+    } catch (error) { rejectCatalog(res, error); }
   });
 
-  const catalogInflight = new Map<string, Promise<unknown>>();
-  const catalogLastAttempt = new Map<string, number>();
-  router.get('/catalog', async (req, res, next) => {
+  router.get('/catalog', async (req, res) => {
     res.set('Cache-Control', 'no-store');
     try {
-      const site = authenticateCatalog(req);
+      const site = authenticateCatalog(req, res);
       const kind = queryScalar(req, 'kind') as CatalogKind;
       const keyword = queryScalar(req, 'keyword');
       const rawPage = queryScalar(req, 'page');
@@ -302,31 +329,27 @@ export function createAllianceRouter(overrides?: Partial<AllianceDeps>): Router 
         (candidate && (!/^fyt-observe-[a-f0-9]{64}$/.test(candidate) || keyword || page !== 1 || cursor))) {
         throw new HttpError(400, '目录查询参数无效', 'CATALOG_BAD_QUERY');
       }
-      const key = JSON.stringify([site, kind, keyword, page, cursor, candidate]);
-      const lane = JSON.stringify([site, kind]);
+      const apikey = await deps.resolveCatalogSite(site);
+      const key = JSON.stringify([site, apikey, kind, keyword, page, cursor, candidate]);
       let task = catalogInflight.get(key);
       if (!task) {
-        if (catalogInflight.size >= 12 || deps.nowMs() - (catalogLastAttempt.get(lane) ?? -Infinity) < 800) {
+        if (catalogInflight.size >= 12) {
           res.set('Retry-After', '1');
           throw new HttpError(429, '请稍后刷新目录', 'CATALOG_THROTTLED');
         }
-        if (!catalogLastAttempt.has(lane) && catalogLastAttempt.size >= 256) {
-          const oldest = catalogLastAttempt.keys().next().value;
-          if (oldest) catalogLastAttempt.delete(oldest);
-        }
-        catalogLastAttempt.set(lane, deps.nowMs());
         task = (async () => {
-          const siteId = await deps.resolveSiteId(site);
-          const apikey = await deps.resolveApikey(siteId);
-          return { ...await deps.readCatalog(site, apikey, { kind, keyword, page, cursor, candidate }), site, observedAt: new Date(deps.nowMs()).toISOString() };
+          const data = await deps.readCatalog(site, apikey, { kind, keyword, page, cursor, candidate });
+          return { ...data, site, observedAt: 'observedAt' in data ? data.observedAt : new Date(deps.nowMs()).toISOString() };
         })();
         catalogInflight.set(key, task);
         void task.finally(() => catalogInflight.delete(key)).catch(() => {});
       }
-      res.json({ ok: true, data: await task });
+      const data = await task;
+      requireCatalogScope(req);
+      if (await deps.resolveCatalogSite(site) !== apikey) throw new HttpError(403, '目录站点授权已更新', 'CATALOG_SITE_DISABLED');
+      res.json({ ok: true, data });
     } catch (error) {
-      const status = error instanceof HttpError ? error.status : 502;
-      res.status(status).json({ ok: false, code: status === 502 ? 'CATALOG_UPSTREAM_UNAVAILABLE' : error instanceof HttpError ? error.code : 'CATALOG_FAILED' });
+      rejectCatalog(res, error);
     }
   });
 
