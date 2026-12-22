@@ -112,7 +112,7 @@ export function createCatalogReader(deps = { readGoodsList, readGoodsDetail, fet
       if (kind === 'tb' || !entry || entry.until <= Date.now()) throw new HttpError(404, '请从当前列表重新打开详情', 'CATALOG_REFERENCE_EXPIRED');
       const raw = await deps.readGoodsDetail(kind, { goods_id: entry.id, goods_sign: entry.sign || undefined }, apikey, true);
       const item = goods(site, kind, raw);
-      if (!item || item.ref !== candidate) throw unavailable();
+      if (!item || item.ref !== candidate) throw new HttpError(409, '详情与候选标识不一致', 'CATALOG_DETAIL_MISMATCH');
       return { items: [item], hasMore: false, cursor: null };
     }
     const result = await deps.readGoodsList(kind, { keyword, page, size: 20, min_id: cursor }, apikey, true);
