@@ -9,6 +9,12 @@ import { canonicalQuery, createAllianceRouter } from '../src/routes/alliance.js'
 
 const prefix = '/api/integration/alliance';
 
+function signal() {
+  let release: () => void = () => {};
+  const promise = new Promise<void>(resolve => { release = resolve; });
+  return { promise, release };
+}
+
 async function serve(t: TestContext, overrides: NonNullable<Parameters<typeof createAllianceRouter>[0]>) {
   const secret = randomUUID();
   const keys = { primary: { secret, sites: ['site-a', 'site-b'], catalogSites: ['site-a', 'site-b'] } };
@@ -65,19 +71,21 @@ test('signed catalog returns 200 activities and isolates site references', { tim
 });
 
 test('12 distinct signed queries stay isolated, a duplicate shares its slot, and the next distinct query can retry', { timeout: 10_000 }, async t => {
-  const allStarted = Promise.withResolvers<void>();
-  const duplicateArrived = Promise.withResolvers<void>();
-  const release = Promise.withResolvers<void>();
+  const allStarted = signal();
+  const duplicateArrived = signal();
+  const release = signal();
   const started = new Set<string>();
   let resolves = 0;
+  let providerCalls = 0;
   const { get } = await serve(t, {
     resolveCatalogSite: async site => {
-      if (++resolves === 14) duplicateArrived.resolve();
+      if (++resolves === 14) duplicateArrived.release();
       return site;
     },
     readCatalog: async (site, _provider, { keyword }) => {
+      providerCalls += 1;
       started.add(site + '/' + keyword);
-      if (started.size === 12) allStarted.resolve();
+      if (started.size === 12) allStarted.release();
       await release.promise;
       return { items: [{ title: site + '/' + keyword }], cursor: null, hasMore: false };
     },
@@ -95,7 +103,7 @@ test('12 distinct signed queries stay isolated, a duplicate shares its slot, and
     void duplicate.catch(() => {});
     await Promise.race([duplicateArrived.promise, duplicate]);
   } finally {
-    release.resolve();
+    release.release();
   }
   const results = await active;
   for (const [i, result] of results.entries()) {
@@ -104,6 +112,7 @@ test('12 distinct signed queries stay isolated, a duplicate shares its slot, and
   }
   assert.equal((await duplicate)?.status, 200);
   assert.equal(started.size, 12);
+  assert.equal(providerCalls, 12);
   assert.equal((await get('/catalog', { site: 'site-b', kind: 'vip', keyword: 'overflow' })).status, 200);
 });
 
@@ -162,10 +171,14 @@ test('site stop and restore cover access and reads; grant is current at response
   assert.equal((await access()).status, 200);
   assert.equal((await catalog()).status, 200);
   revokeAt = resolveCount + 1;
-  assert.equal((await access()).status, 403);
+  const revokedAccess = await access();
   keys.primary.catalogSites = ['site-a'];
   revokeAt = resolveCount + 2;
-  assert.equal((await catalog()).status, 403);
+  const revokedCatalog = await catalog();
+  for (const response of [revokedAccess, revokedCatalog]) {
+    assert.equal(response.status, 403);
+    assert.equal(response.body.code, 'CATALOG_SCOPE_REQUIRED');
+  }
   keys.primary.catalogSites = ['site-a'];
   assert.equal((await access()).status, 200);
   assert.equal((await catalog()).status, 200);
