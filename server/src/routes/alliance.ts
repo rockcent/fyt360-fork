@@ -12,12 +12,15 @@ import crypto from 'node:crypto';
 import { HttpError } from '../middleware/errors.js';
 import { isSiteAllianceExtendId, mapAllianceEvent, type AllianceMappedEvent } from '../lib/alliance-events.js';
 
+import { catalogKinds, createCatalogReader, type CatalogKind } from '../lib/alliance-catalog.js';
+
 // ── S2S 鉴权：每 key 独立 secret + key→site 白名单（契约 v4） ────────────────
 // ALLIANCE_KEYS='{"key1":{"secret":"...","sites":["site-a"]},"key2":{...}}'
 // key 入签名串，换 header 无 secret 签不出合法签名。
 export interface AllianceKeyEntry {
   secret: string;
   sites: string[];
+  catalogSites?: string[];
 }
 
 export interface AllianceUnionResult {
@@ -40,6 +43,7 @@ export interface AllianceDeps {
   ) => Promise<AllianceUnionResult>;
   loadKeys: () => Record<string, AllianceKeyEntry>;
   nowMs: () => number;
+  readCatalog: ReturnType<typeof createCatalogReader>;
 }
 
 const MAX_CLOCK_SKEW_SEC = 300;
@@ -210,6 +214,7 @@ const defaultDeps: AllianceDeps = {
   },
   loadKeys: loadAllianceKeys,
   nowMs: () => Date.now(),
+  readCatalog: createCatalogReader(),
 };
 
 export function createAllianceRouter(overrides?: Partial<AllianceDeps>): Router {
@@ -217,7 +222,7 @@ export function createAllianceRouter(overrides?: Partial<AllianceDeps>): Router 
   const router = Router();
 
   /** 返回该请求绑定的 site；鉴权失败抛 401/403。 */
-  function authenticate(req: Request): { key: string; site: string } {
+  function authenticate(req: Request): { key: string; site: string; entry: AllianceKeyEntry } {
     const keys = deps.loadKeys();
     const key = headerString(req, 'x-alliance-key');
     const ts = headerString(req, 'x-alliance-timestamp');
@@ -257,8 +262,73 @@ export function createAllianceRouter(overrides?: Partial<AllianceDeps>): Router 
       throw new HttpError(403, '该 key 无权访问此站点', 'ALLIANCE_SITE_FORBIDDEN');
     }
 
-    return { key, site };
+    return { key, site, entry };
   }
+
+  function authenticateCatalog(req: Request) {
+    const { site, entry } = authenticate(req);
+    if (!Array.isArray(entry.catalogSites) || !entry.catalogSites.includes(site)) {
+      throw new HttpError(403, '目录选品未授权', 'CATALOG_SCOPE_REQUIRED');
+    }
+    return site;
+  }
+  router.get('/catalog/access', (req, res, next) => {
+    res.set('Cache-Control', 'no-store');
+    try {
+      const site = authenticateCatalog(req);
+      if (Object.keys(req.query).length !== 1) throw new HttpError(400, '目录查询参数无效', 'CATALOG_BAD_QUERY');
+      res.json({ ok: true, data: { site, allowed: true } });
+    } catch (error) { next(error); }
+  });
+
+  const catalogInflight = new Map<string, Promise<unknown>>();
+  const catalogLastAttempt = new Map<string, number>();
+  router.get('/catalog', async (req, res, next) => {
+    res.set('Cache-Control', 'no-store');
+    try {
+      const site = authenticateCatalog(req);
+      const kind = queryScalar(req, 'kind') as CatalogKind;
+      const keyword = queryScalar(req, 'keyword');
+      const rawPage = queryScalar(req, 'page');
+      const page = rawPage ? Number(rawPage) : 1;
+      const cursor = queryScalar(req, 'cursor') || undefined;
+      const candidate = queryScalar(req, 'candidate') || undefined;
+      const local = kind === 'activity' || kind === 'points';
+      if (Object.keys(req.query).some((k) => !['site', 'kind', 'keyword', 'page', 'cursor', 'candidate'].includes(k)) ||
+        !catalogKinds.includes(kind) || keyword.length > 80 || !Number.isInteger(page) || page < 1 || page > 10 ||
+        (cursor && (kind !== 'tb' || !/^[-_.a-zA-Z0-9]{1,120}$/.test(cursor))) ||
+        (kind === 'tb' && page > 1 && !cursor) ||
+        (local && (page !== 1 || candidate)) ||
+        (candidate && (!/^fyt-observe-[a-f0-9]{64}$/.test(candidate) || keyword || page !== 1 || cursor))) {
+        throw new HttpError(400, '目录查询参数无效', 'CATALOG_BAD_QUERY');
+      }
+      const key = JSON.stringify([site, kind, keyword, page, cursor, candidate]);
+      const lane = JSON.stringify([site, kind]);
+      let task = catalogInflight.get(key);
+      if (!task) {
+        if (catalogInflight.size >= 12 || deps.nowMs() - (catalogLastAttempt.get(lane) ?? -Infinity) < 800) {
+          res.set('Retry-After', '1');
+          throw new HttpError(429, '请稍后刷新目录', 'CATALOG_THROTTLED');
+        }
+        if (!catalogLastAttempt.has(lane) && catalogLastAttempt.size >= 256) {
+          const oldest = catalogLastAttempt.keys().next().value;
+          if (oldest) catalogLastAttempt.delete(oldest);
+        }
+        catalogLastAttempt.set(lane, deps.nowMs());
+        task = (async () => {
+          const siteId = await deps.resolveSiteId(site);
+          const apikey = await deps.resolveApikey(siteId);
+          return { ...await deps.readCatalog(site, apikey, { kind, keyword, page, cursor, candidate }), site, observedAt: new Date(deps.nowMs()).toISOString() };
+        })();
+        catalogInflight.set(key, task);
+        void task.finally(() => catalogInflight.delete(key)).catch(() => {});
+      }
+      res.json({ ok: true, data: await task });
+    } catch (error) {
+      const status = error instanceof HttpError ? error.status : 502;
+      res.status(status).json({ ok: false, code: status === 502 ? 'CATALOG_UPSTREAM_UNAVAILABLE' : error instanceof HttpError ? error.code : 'CATALOG_FAILED' });
+    }
+  });
 
   // ── 能力卡（声明 FYT 侧能力；不自动开启 alliance 的 enabled） ───────────────
   router.get('/capabilities', async (req: Request, res: Response, next: NextFunction): Promise<void> => {

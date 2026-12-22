@@ -3,7 +3,9 @@
 // 对外统一契约：page（≥1）、size（1-100）、keyword + 各平台透传白名单；
 // 平台参数差异在此吸收：jd/vip=pageindex/pagesize，pdd=page/page_size，tb=游标 min_id/tb_p（pagesize 仅限 1,2,10,20,50,100）
 import { Router, type Request, type Response, type NextFunction } from 'express';
-import { hjkCall, extractList, normalizeGoods } from '../lib/haojingke.js';
+import { normalizeGoods } from '../lib/haojingke.js';
+import { clampInt, readGoodsDetail, readGoodsList } from '../lib/goods-read.js';
+export { buildListParams } from '../lib/goods-read.js';
 import { resolveHjkConfig, resolveHjkConfigBySiteId, type HjkProviderConfig } from '../lib/provider.js';
 import { HttpError } from '../middleware/errors.js';
 import { optionalUser } from '../middleware/auth.js';
@@ -25,74 +27,13 @@ async function resolveCfgForReq(req: Request): Promise<HjkProviderConfig> {
 
 const PLATFORMS = new Set(['jd', 'tb', 'pdd', 'vip']);
 
-/** 各平台 goodslist 透传参数白名单（不含分页，分页单独映射）；
- *  buildListParams export：chat.ts search_goods 工具复用（分页/必填/白名单契约单点维护） */
-const LIST_PASS: Record<string, Set<string>> = {
-  jd: new Set(['keyword', 'cid1', 'cid2', 'cid3', 'goods_ids', 'minprice', 'maxprice', 'mincommission', 'maxcommission', 'sortname', 'sort', 'ispg', 'iscoupon', 'ishot', 'owner', 'isunion']),
-  tb: new Set(['keyword', 'tb_p', 'min_id', 'limitrate', 'is_tmall', 'is_coupon', 'is_shopping', 'startprice', 'endprice', 'sort']),
-  pdd: new Set(['keyword', 'cat_id', 'opt_id', 'block_cats', 'with_coupon', 'sort_type', 'minprice', 'maxprice', 'mincommission', 'maxcommission', 'minsale', 'maxsale', 'ispg', 'isunion', 'goods_sign']),
-  vip: new Set(['channelType', 'sourceType', 'jxCode', 'fieldName', 'order', 'openId', 'realCall', 'chanTag', 'offset']),
-};
-
-const TB_PAGESIZES = new Set([1, 2, 10, 20, 50, 100]);
-
-function clampInt(v: unknown, min: number, max: number, dflt: number): number {
-  const n = Number(v);
-  if (!Number.isFinite(n)) return dflt;
-  return Math.min(max, Math.max(min, Math.floor(n)));
-}
-
-/** 各平台列表参数构建（export：chat.ts search_goods 工具复用，分页/必填/白名单契约单点维护） */
-export function buildListParams(platform: string, query: Record<string, unknown>): Record<string, string | number | undefined> {
-  const page = clampInt(query.page ?? query.pageindex, 1, 10_000, 1);
-  const size = clampInt(query.size ?? query.pagesize, 1, 100, platform === 'vip' ? 20 : 10);
-  const params: Record<string, string | number | undefined> = { keyword: query.keyword as string | undefined };
-
-  if (platform === 'jd' || platform === 'vip') {
-    params.pageindex = page;
-    params.pagesize = size;
-  } else if (platform === 'pdd') {
-    params.page = page;
-    params.page_size = size;
-  } else {
-    // tb：游标分页；pagesize 只允许特定档位，取不超过 size 的最大档
-    const snapped = [...TB_PAGESIZES].filter((n) => n <= size).pop() ?? 1;
-    params.pagesize = snapped;
-    if (page > 1 && !query.min_id && !query.tb_p) {
-      throw new HttpError(400, 'TB_CURSOR_REQUIRED', '淘宝分页为游标式：翻页请传上一页返回的 min_id（或 tb_p）');
-    }
-  }
-
-  const pass = LIST_PASS[platform];
-  for (const [k, v] of Object.entries(query)) {
-    if (pass.has(k) && typeof v === 'string' && v !== '') params[k] = v;
-  }
-  return params;
-}
-
 async function listHandler(req: Request, res: Response, next: NextFunction): Promise<void> {
   try {
     const platform = String(req.params.platform ?? '');
     if (!PLATFORMS.has(platform)) throw new HttpError(404, 'BAD_PLATFORM', `不支持的平台：${platform}`);
 
     const cfg = await resolveCfgForReq(req);
-    const params = buildListParams(platform, req.query);
-
-    // vip：实测（2026-09-21）必须带 channelType=1 + sourceType=0 才返回 goodsInfoList；
-    // 传 openId=default_open_id/realCall 反而污染请求导致恒空，故仅在调用方显式传入时透传。
-    // 关键词搜索走专用 goodsquery 端点（D先生 定稿 2026-09-29：vip 搜索单独接口，支持 keyword/价格区间/排序）；
-    // 无词浏览仍走 goodslist（channelType 注入仅限 goodslist，goodsquery 传了反而污染）
-    const useQuery = platform === 'vip' && String(params.keyword ?? '').trim() !== '';
-    if (platform === 'vip' && !useQuery) {
-      params.channelType = (params.channelType as string) ?? '1';
-      params.sourceType = (params.sourceType as string) ?? '0';
-    }
-
-    const endpoint = useQuery ? 'vip/goodsquery' : `${platform}/goodslist`;
-    const { payload } = await hjkCall(endpoint, params, cfg.apikey);
-    const size = Number(params.pagesize ?? params.page_size ?? 10);
-    const { items, hasMore, cursor } = extractList(platform, payload, size);
-
+    const { items, hasMore, cursor, size } = await readGoodsList(platform, req.query, cfg.apikey);
     res.json({
       ok: true,
       data: {
@@ -126,20 +67,7 @@ async function detailHandler(req: Request, res: Response, next: NextFunction): P
       params.goods_sign = sign;
     }
 
-    const { payload } = await hjkCall(`${platform}/goodsdetail`, params, cfg.apikey);
-    const raw = payload.data;
-    // vip 详情的 data 是数组（最多 10 个 sku），其余平台是对象；防御式取第一个对象值
-    let item: Record<string, unknown>;
-    if (Array.isArray(raw)) {
-      item = (raw[0] as Record<string, unknown> | undefined) ?? {};
-    } else {
-      const data = (raw ?? {}) as Record<string, unknown>;
-      item =
-        ((data.data as Record<string, unknown>) ?? null) ??
-        ((data.goods as Record<string, unknown>) ?? null) ??
-        ((data.goodsInfo as Record<string, unknown>) ?? null) ??
-        data;
-    }
+    const item = await readGoodsDetail(platform, params, cfg.apikey);
     res.json({ ok: true, data: { platform, goods: normalizeGoods(platform, item) } });
   } catch (e) {
     next(e);

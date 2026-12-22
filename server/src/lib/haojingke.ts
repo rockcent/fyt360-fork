@@ -113,7 +113,7 @@ export async function hjkCall(
   params: Record<string, string | number | undefined>,
   apikey: string,
   version: 'v1' | 'v2' = 'v1',
-  opts?: { sign?: string; baseUrl?: string; method?: 'GET' | 'POST'; keepBizError?: boolean }
+  opts?: { sign?: string; baseUrl?: string; method?: 'GET' | 'POST'; keepBizError?: boolean; boundedRead?: boolean }
 ): Promise<HjkCallResult> {
   const qs = new URLSearchParams({ apikey });
   for (const [k, v] of Object.entries(params)) {
@@ -128,14 +128,15 @@ export async function hjkCall(
   await rateLimitSlot(apikey);
 
   let lastErr: Error | null = null;
-  for (let attempt = 0; attempt <= RETRIES; attempt++) {
+  for (let attempt = 0; attempt <= (opts?.boundedRead ? 0 : RETRIES); attempt++) {
     if (attempt > 0) await new Promise((r) => setTimeout(r, 300 * 2 ** (attempt - 1)));
     const ctrl = new AbortController();
-    const timer = setTimeout(() => ctrl.abort(), TIMEOUT_MS);
+    const timer = setTimeout(() => ctrl.abort(), opts?.boundedRead ? 6500 : TIMEOUT_MS);
     try {
       const res = await fetch(url, {
         method,
         signal: ctrl.signal,
+        redirect: opts?.boundedRead ? 'error' : 'follow',
         headers: method === 'POST' ? { 'Content-Type': 'application/x-www-form-urlencoded' } : undefined,
       });
       const text = await res.text();
