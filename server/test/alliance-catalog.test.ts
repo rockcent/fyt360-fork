@@ -92,3 +92,30 @@ test('goods projection retains one observation per site and never treats a VIP d
   await assert.rejects(reader('b', 'internal-key', { ...query, candidate: a.items[0].ref }));
   await assert.rejects(reader('a', 'internal-key', { ...query, candidate: a.items[0].ref }));
 });
+
+test('JD preserves the observed list item and never requests detail for an opaque identifier', async () => {
+  const { createCatalogReader } = await import('../src/lib/alliance-catalog.js');
+  const fixture: Record<string, unknown> = {
+    goods_id: 'opaque-catalog-id', itemId: 'opaque-catalog-id', skuId: '',
+    goods_name: '京东列表样例', price: 20, price_after: 17,
+  };
+  let details = 0;
+  const reader = createCatalogReader({
+    readGoodsList: async () => ({ items: [fixture], cursor: null, hasMore: false, size: 20 }),
+    readGoodsDetail: async () => { details += 1; return { goods_id: 'different-item' }; },
+    fetchActivityPage: async () => null,
+    fetchFasttype: async () => ({ ok: true, data: [] }),
+  });
+  const q = { kind: 'jd', keyword: '', page: 1 } as const;
+  const listing = await reader('a', 'fixture-key', q);
+  const item = listing.items[0];
+  assert.equal(item.detailAvailable, false);
+  assert.equal(item.price, 20);
+  assert.doesNotMatch(JSON.stringify(listing), /opaque-catalog-id/);
+  await assert.rejects(reader('a', 'fixture-key', { ...q, candidate: item.ref }), { status: 409 });
+  assert.equal(details, 0);
+  for (const badId of [undefined, ' ', Number.MAX_SAFE_INTEGER + 1]) {
+    fixture.goods_id = badId;
+    await assert.rejects(reader('a', 'fixture-key', q), { status: 502 });
+  }
+});

@@ -173,3 +173,5 @@
 GET /api/integration/alliance/catalog/access 与 GET /api/integration/alliance/catalog 沿用 v4 签名。除原 sites 范围外，调用 key 还需在 catalogSites 显式授权对应站点。授权须覆盖内部二次展示。目录仅为 OBSERVE 候选，不返回推广链、原始载荷、商品签名、归属或发放资格。
 
 目录参数 kind 支持 activity、points、jd、tb、pdd、vip。keyword 在商品渠道传给原平台搜索接口。淘宝翻页需要上一页 cursor，详情使用列表快照。京东、拼多多与唯品会可使用目录返回的 candidate 引用读取详情，签名与外部标识均仅驻留 FYT 服务端。活动按 total 推进，遇空页先于总数、重复页、上限或供给错误返回失败，避免发布部分目录。
+
+2026-12-22 京东目录抽样中，列表与详情的 opaque 标识无法关联，样本未提供可用 SKU。京东和淘宝候选均展示列表采集条件。京东按引用请求详情会返回 409，且不会调用供应商详情；淘宝仍仅使用列表。其他渠道继续执行对应的同品校验。

@@ -81,7 +81,9 @@ function goods(site: string, kind: CatalogKind, row: Record<string, unknown>) {
   const item = normalizeGoods(kind, row);
   const vipCoupon = kind === 'vip' && row.couponInfo && typeof row.couponInfo === 'object' && !Array.isArray(row.couponInfo)
     ? row.couponInfo as Record<string, unknown> : undefined;
-  if (!item.id || !text(item.title)) return null;
+  const upstreamId = kind === 'vip' ? row.goodsId : row.goods_id;
+  if (typeof upstreamId === 'number' && !Number.isSafeInteger(upstreamId)) return null;
+  if (!item.id.trim() || !text(item.title)) return null;
   return {
     ref: ref(site, kind, item.id), kind, title: text(item.title), terms: null, category: null,
     startsAt: catalogDate(row.coupon_start_time ?? row.couponStartTime ?? vipCoupon?.useStartTime),
@@ -90,7 +92,8 @@ function goods(site: string, kind: CatalogKind, row: Record<string, unknown>) {
     price: amount(kind === 'vip' ? row.marketPrice : row.price),
     offerPrice: amount(kind === 'vip' ? row.vipPrice : row.price_after),
     coupon: kind === 'vip' ? null : amount(row.discount),
-    detailAvailable: kind !== 'tb' && (kind !== 'pdd' || !!token(row.goods_sign ?? row.goodsSign)),
+    // JD goodsdetail has no proven same-item mapping for the observed opaque list identifiers.
+    detailAvailable: kind === 'vip' || (kind === 'pdd' && !!token(row.goods_sign ?? row.goodsSign)),
   };
 }
 
@@ -108,6 +111,7 @@ export function createCatalogReader(deps = { readGoodsList, readGoodsDetail, fet
     }
 
     if (candidate) {
+      if (kind === 'jd') throw new HttpError(409, '京东详情暂无法核实同品', 'CATALOG_DETAIL_UNVERIFIED');
       const entry = references.get(JSON.stringify([site, kind, candidate]));
       if (kind === 'tb' || !entry || entry.until <= Date.now()) throw new HttpError(404, '请从当前列表重新打开详情', 'CATALOG_REFERENCE_EXPIRED');
       const raw = await deps.readGoodsDetail(kind, { goods_id: entry.id, goods_sign: entry.sign || undefined }, apikey, true);
