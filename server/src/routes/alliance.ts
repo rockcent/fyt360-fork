@@ -306,6 +306,7 @@ export function createAllianceRouter(overrides?: Partial<AllianceDeps>): Router 
       if (Object.keys(req.query).length !== 1) throw new HttpError(400, '目录查询参数无效', 'CATALOG_BAD_QUERY');
       const site = authenticateCatalog(req, res);
       await deps.resolveCatalogSite(site);
+      requireCatalogScope(req);
       res.json({ ok: true, data: { site, allowed: true } });
     } catch (error) { rejectCatalog(res, error); }
   });
@@ -345,8 +346,8 @@ export function createAllianceRouter(overrides?: Partial<AllianceDeps>): Router 
         void task.finally(() => catalogInflight.delete(key)).catch(() => {});
       }
       const data = await task;
-      requireCatalogScope(req);
       if (await deps.resolveCatalogSite(site) !== apikey) throw new HttpError(403, '目录站点授权已更新', 'CATALOG_SITE_DISABLED');
+      requireCatalogScope(req);
       res.json({ ok: true, data });
     } catch (error) {
       rejectCatalog(res, error);
