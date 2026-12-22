@@ -18,7 +18,7 @@ export interface HjkProviderConfig {
 }
 
 const CACHE_TTL_MS = 60_000;
-const cache = new Map<string, { cred: ProviderCred | null; expires: number }>();
+const cache = new Map<string, { cred: ProviderCred | null; expires: number; siteCode?: string }>();
 
 /** 按 site code + provider 解析供应商凭据，60s 缓存；未配置抛 503 */
 export async function resolveProvider(
@@ -72,19 +72,19 @@ export async function resolveHjkConfigBySiteId(siteId: string): Promise<HjkProvi
     return { siteId, apikey: hit.cred.apikey, apiSecret: hit.cred.apiSecret };
   }
   const { rows } = await pool.query(
-    `SELECT apikey, api_secret FROM provider_config
-      WHERE site_id = $1::uuid AND provider = 'mayixingqiu' AND status = 'active'
-      LIMIT 1`,
+    `SELECT s.code, pc.apikey, pc.api_secret FROM site s
+      LEFT JOIN provider_config pc ON pc.site_id = s.site_id AND pc.provider = 'mayixingqiu' AND pc.status = 'active'
+      WHERE s.site_id = $1::uuid LIMIT 1`,
     [siteId],
   );
-  const cred: ProviderCred | null = rows[0]
+  const cred: ProviderCred | null = rows[0]?.apikey
     ? {
         siteId,
         apikey: String(rows[0].apikey),
         apiSecret: rows[0].api_secret != null ? String(rows[0].api_secret) : null,
       }
     : null;
-  cache.set(ck, { cred, expires: Date.now() + CACHE_TTL_MS });
+  cache.set(ck, { cred, expires: Date.now() + CACHE_TTL_MS, siteCode: rows[0]?.code });
   if (!cred) throw new HttpError(503, 'PROVIDER_NOT_CONFIGURED', '该站点未配置 mayixingqiu 凭据');
   return { siteId, apikey: cred.apikey, apiSecret: cred.apiSecret };
 }
@@ -92,9 +92,20 @@ export async function resolveHjkConfigBySiteId(siteId: string): Promise<HjkProvi
 export function invalidateProviderCache(siteCode?: string): void {
   if (siteCode) {
     for (const k of cache.keys()) {
-      if (k.endsWith(`:${siteCode}`)) cache.delete(k);
+      if (k.endsWith(`:${siteCode}`) || cache.get(k)?.siteCode === siteCode) cache.delete(k);
     }
   } else {
     cache.clear();
   }
+}
+
+/** Catalog permission probes use live site and credential state, never the legacy TTL cache. */
+export async function resolveCatalogSite(site: string): Promise<string> {
+  const { rows } = await pool.query(
+    `SELECT pc.apikey FROM site s JOIN provider_config pc ON pc.site_id = s.site_id
+      WHERE s.code = $1 AND s.status = 'active' AND pc.provider = 'mayixingqiu'
+        AND pc.status = 'active' LIMIT 1`, [site],
+  );
+  if (!rows[0]?.apikey) throw new HttpError(403, '目录站点不可用', 'CATALOG_SITE_DISABLED');
+  return String(rows[0].apikey);
 }

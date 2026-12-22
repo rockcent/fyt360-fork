@@ -2,6 +2,7 @@
 // 网关：api-gw.haojingke.com，鉴权 = apikey 查询参数（免费开放 API，无签名，实测 2026-09-21）
 // 设计约束（M2 方案 §0）：商品不入库，只做实时拉取；限频 + 超时 + 重试保护上游
 import { createHash } from 'node:crypto';
+import { setTimeout as delay } from 'node:timers/promises';
 import { HttpError } from '../middleware/errors.js';
 
 const GATEWAY = 'http://api-gw.haojingke.com/index.php';
@@ -78,18 +79,19 @@ export function selfTestMd5Sign(): boolean {
 
 /** 每 apikey 串行队列 + 最小间隔，防止突发打爆上游 */
 const lastStart = new Map<string, number>();
-let chain: Promise<void> = Promise.resolve();
 
-async function rateLimitSlot(apikey: string): Promise<void> {
-  const run = chain.then(async () => {
-    const last = lastStart.get(apikey) ?? 0;
-    const wait = MIN_INTERVAL_MS - (Date.now() - last);
-    if (wait > 0) await new Promise((r) => setTimeout(r, wait));
-    lastStart.set(apikey, Date.now());
-  });
-  // 队列容错：前一个失败不阻塞后续
-  chain = run.catch(() => {});
-  await run;
+export async function rateLimitSlot(apikey: string, signal?: AbortSignal): Promise<void> {
+  const now = Date.now();
+  for (const [key, at] of lastStart) if (at + MIN_INTERVAL_MS <= now) lastStart.delete(key);
+  if (!lastStart.has(apikey) && lastStart.size >= 512) throw new HttpError(429, '供应商请求队列已满', 'CATALOG_THROTTLED');
+  const at = Math.max(now, (lastStart.get(apikey) ?? 0) + MIN_INTERVAL_MS);
+  if (at - now > 1000 || signal?.aborted) throw new HttpError(504, '供应商等待超时', 'CATALOG_UPSTREAM_TIMEOUT');
+  lastStart.set(apikey, at);
+  if (at > now) {
+    try { await delay(at - now, undefined, { signal }); }
+    catch { throw new HttpError(504, '供应商等待超时', 'CATALOG_UPSTREAM_TIMEOUT'); }
+  }
+  if (signal?.aborted) throw new HttpError(504, '供应商等待超时', 'CATALOG_UPSTREAM_TIMEOUT');
 }
 
 export interface HjkCallResult {
@@ -113,7 +115,7 @@ export async function hjkCall(
   params: Record<string, string | number | undefined>,
   apikey: string,
   version: 'v1' | 'v2' = 'v1',
-  opts?: { sign?: string; baseUrl?: string; method?: 'GET' | 'POST'; keepBizError?: boolean }
+  opts?: { sign?: string; baseUrl?: string; method?: 'GET' | 'POST'; keepBizError?: boolean; boundedRead?: boolean }
 ): Promise<HjkCallResult> {
   const qs = new URLSearchParams({ apikey });
   for (const [k, v] of Object.entries(params)) {
@@ -128,14 +130,15 @@ export async function hjkCall(
   await rateLimitSlot(apikey);
 
   let lastErr: Error | null = null;
-  for (let attempt = 0; attempt <= RETRIES; attempt++) {
+  for (let attempt = 0; attempt <= (opts?.boundedRead ? 0 : RETRIES); attempt++) {
     if (attempt > 0) await new Promise((r) => setTimeout(r, 300 * 2 ** (attempt - 1)));
     const ctrl = new AbortController();
-    const timer = setTimeout(() => ctrl.abort(), TIMEOUT_MS);
+    const timer = setTimeout(() => ctrl.abort(), opts?.boundedRead ? 6500 : TIMEOUT_MS);
     try {
       const res = await fetch(url, {
         method,
         signal: ctrl.signal,
+        redirect: opts?.boundedRead ? 'error' : 'follow',
         headers: method === 'POST' ? { 'Content-Type': 'application/x-www-form-urlencoded' } : undefined,
       });
       const text = await res.text();
@@ -143,19 +146,19 @@ export async function hjkCall(
       try {
         body = JSON.parse(text) as Record<string, unknown>;
       } catch {
-        throw new HttpError(502, `UPSTREAM_BAD_JSON`, `供应商返回非 JSON（HTTP ${res.status}）`);
+        throw new HttpError(502, `供应商返回非 JSON（HTTP ${res.status}）`, 'UPSTREAM_BAD_JSON');
       }
       if (!res.ok) {
         const msg = typeof body.message === 'string' ? body.message : `HTTP ${res.status}`;
         // 4xx 语义性失败不重试；5xx 重试
-        if (res.status < 500) throw new HttpError(502, 'UPSTREAM_REJECTED', msg);
-        lastErr = new HttpError(502, 'UPSTREAM_ERROR', msg);
+        if (res.status < 500) throw new HttpError(502, opts?.boundedRead ? '供应商拒绝请求' : msg, 'UPSTREAM_REJECTED');
+        lastErr = new HttpError(502, opts?.boundedRead ? '供应商暂不可用' : msg, 'UPSTREAM_ERROR');
         continue;
       }
       // 部分平台在 HTTP 200 内带业务错误码（jd 转链失败用负数如 -200）
       const code = body.status_code ?? body.code;
       if (typeof code === 'number' && (code >= 400 || code < 0) && !opts?.keepBizError) {
-        throw new HttpError(502, 'UPSTREAM_BUSINESS', String(body.message ?? '上游业务错误'));
+        throw new HttpError(502, opts?.boundedRead ? '供应商业务状态异常' : String(body.message ?? '上游业务错误'), 'UPSTREAM_BUSINESS');
       }
       return { payload: body };
     } catch (e) {
@@ -166,7 +169,9 @@ export async function hjkCall(
       clearTimeout(timer);
     }
   }
-  throw new HttpError(504, 'UPSTREAM_TIMEOUT', `供应商接口超时：${lastErr?.message ?? 'unknown'}`);
+  if (lastErr instanceof HttpError) throw lastErr;
+  if (opts?.boundedRead && lastErr?.name !== 'AbortError') throw new HttpError(502, '供应商网络不可用', 'UPSTREAM_ERROR');
+  throw new HttpError(504, opts?.boundedRead ? '供应商接口超时' : `供应商接口超时：${lastErr?.message ?? 'unknown'}`, 'UPSTREAM_TIMEOUT');
 }
 
 // ---------------------------------------------------------------------------
@@ -202,6 +207,8 @@ export interface FasttypeResult {
   message?: string;
   /** true=本次命中缓存/在途复用（用于日志与调试） */
   cached?: boolean;
+  observedAt?: string;
+  timeout?: boolean;
 }
 
 /**
@@ -210,17 +217,18 @@ export interface FasttypeResult {
  * @param uid 上游按 uid 缓存；固定 '1'（真实 uid 会打穿缓存拖慢响应）
  * @param force true 时绕过缓存（后台编辑等需要最新数据的场景）
  */
-export async function fetchFasttype(apikey: string, uid = '1', force = false): Promise<FasttypeResult> {
+export async function fetchFasttype(apikey: string, uid = '1', force = false, catalog = false): Promise<FasttypeResult> {
   if (!apikey) return { ok: false, data: [], message: '未配置供应商 apikey' };
-  const key = `${apikey}|${uid}`;
+  const key = JSON.stringify([apikey, uid, catalog]);
 
   if (!force) {
     const hit = fasttypeCache.get(key);
-    if (hit && Date.now() - hit.at < FASTTYPE_TTL_MS) return { ok: true, data: hit.data, cached: true };
+    if (hit && Date.now() - hit.at < (catalog ? 15000 : FASTTYPE_TTL_MS)) return { ok: true, data: hit.data, cached: true, observedAt: new Date(hit.at).toISOString() };
     const running = fasttypeInflight.get(key);
     if (running) {
       try {
-        return { ok: true, data: await running, cached: true };
+        const data = await running;
+        return { ok: true, data, cached: true, observedAt: new Date(fasttypeCache.get(key)?.at ?? Date.now()).toISOString() };
       } catch {
         return { ok: false, data: [], message: '上游异常' };
       }
@@ -231,12 +239,13 @@ export async function fetchFasttype(apikey: string, uid = '1', force = false): P
     const ctrl = new AbortController();
     const timer = setTimeout(() => ctrl.abort(), FASTTYPE_TIMEOUT_MS);
     try {
+      if (catalog) await rateLimitSlot(apikey, ctrl.signal);
       const r = await fetch(
         `https://api-gw.haojingke.com/index.php/v2/api/points/fasttype?apikey=${encodeURIComponent(apikey)}&uid=${encodeURIComponent(uid)}`,
-        { headers: { 'User-Agent': 'Mozilla/5.0' }, signal: ctrl.signal },
+        { headers: { 'User-Agent': 'Mozilla/5.0' }, signal: ctrl.signal, redirect: catalog ? 'error' : 'follow' },
       );
       const j = (await r.json().catch(() => null)) as
-        | { status_code?: number; message?: string; data?: Array<Record<string, unknown>> }
+        | { status_code?: number; message?: string; total?: unknown; data?: Array<Record<string, unknown>> }
         | null;
       if (!j || !Array.isArray(j.data)) throw new Error(j?.message ?? '响应异常');
       // ⚠️ 完整度校验（2026-10-03 实测踩过）：上游**会瞬时返回残缺目录**
@@ -247,24 +256,38 @@ export async function fetchFasttype(apikey: string, uid = '1', force = false): P
       //   处置：条目数明显偏少时**不写缓存**并按失败降级（返回空权益），
       //   让下一次请求重新拉完整目录。阈值 20 条：完整目录 81 条，残缺 47 条，
       //   20 足够宽松（正常波动不会低于此），又能拦住整组消失的残缺响应。
-      if (j.data.length < FASTTYPE_MIN_ITEMS) {
+      if (catalog && (!r.ok || Number(j.status_code) !== 200
+        || (j.total != null && Number(j.total) !== j.data.length))) {
+        throw new Error('上游权益目录业务状态或计数异常');
+      }
+      if (!catalog && j.data.length < FASTTYPE_MIN_ITEMS) {
         throw new Error(`上游目录残缺（${j.data.length} 条，疑似瞬时不全响应），本次不写缓存`);
       }
       // 仅成功且完整才写缓存；失败/残缺不污染下次
+      if (catalog && (!j.data.length || j.data.some((row) => !row || typeof row !== 'object'
+        || !String(row.id ?? '').trim() || !String(row.cname ?? row.couponName ?? '').trim())
+        || new Set(j.data.map((row) => String(row.id))).size !== j.data.length)) throw new Error('上游权益条目异常');
+      if (!fasttypeCache.has(key) && fasttypeCache.size >= 512) {
+        const oldest = fasttypeCache.keys().next().value;
+        if (oldest) fasttypeCache.delete(oldest);
+      }
       fasttypeCache.set(key, { at: Date.now(), data: j.data });
       return j.data;
     } finally {
       clearTimeout(timer);
-      fasttypeInflight.delete(key);
+
     }
   })();
 
   fasttypeInflight.set(key, task);
   try {
-    return { ok: true, data: await task };
+    const data = await task;
+    return { ok: true, data, observedAt: new Date(fasttypeCache.get(key)?.at ?? Date.now()).toISOString() };
   } catch (e) {
     const msg = e instanceof Error ? (e.name === 'AbortError' ? `上游超时（>${FASTTYPE_TIMEOUT_MS / 1000}s）` : e.message) : String(e);
-    return { ok: false, data: [], message: msg };
+    return { ok: false, data: [], message: msg, timeout: e instanceof Error && (e.name === 'AbortError' || e instanceof HttpError && e.status === 504) };
+  } finally {
+    if (fasttypeInflight.get(key) === task) fasttypeInflight.delete(key);
   }
 }
 
